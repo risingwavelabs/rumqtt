@@ -8,11 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+* `QoSNotSupported` and `RetainNotSupported` errors of the v5 `StateError`, and `InvalidTopic` of the v5 packet errors.
 ### Changed
-* Allocate the v5 `MqttState` table of unacknowledged publishes on demand instead of reserving a slot for every packet id up to the inflight limit, which took about 14 MB per client by default.
+* v5 packet ids cycle through 1..=65535 instead of the inflight window and skip the ones in use, and `MqttState` keeps unacknowledged publishes in a map. It no longer reserves a slot for every packet id up to the inflight limit, which took about 14 MB per client by default.
+* v5 client no longer reconnects when an ack doesn't arrive. The publish keeps its slot of the inflight window and is resent when the session resumes. If every slot waits for an ack, publishing stops without an error.
+* v5 client returns an error for a publish that the protocol or the limits of the broker don't allow, drops the publish, and keeps the connection open. This covers Maximum Packet Size, Maximum QoS, Retain Available, Topic Alias Maximum, invalid topics and invalid properties. The connection used to fail, and QoS 1/2 publishes failed again on every connection.
+* v5 client returns `StateError::OutgoingPacketTooLarge` for a publish that is too large, instead of `StateError::Deserialization`.
+* v5 `MqttState` leaves the inflight limit to its caller, like `EventLoop`, which compares it with `inflight()`.
 ### Deprecated
 ### Removed
+* `collision` and `collision_ping_count` of the v5 `MqttState`. A publish no longer waits for the packet id of an older one, so the v5 client no longer returns `StateError::CollisionTimeout` or emits `Outgoing::AwaitAck`.
 ### Fixed 
+* v5 client no longer stops publishing when the broker acks out of order.
+* v5 client keeps to the broker's Receive Maximum when a session resumes, and no longer loses queued publishes then.
+* v5 client resends unacknowledged publishes and PUBRELs in the order they were sent, before newer requests, and sets the DUP flag of the publishes.
+* v5 client sends the topic of a topic alias again when the session resumes, because the broker doesn't know the alias on the new connection, and resends unacknowledged publishes with their topic.
+* v5 client no longer loses a request when `poll` is cancelled during a write.
+* v5 client uses the defaults for limits that the last CONNACK doesn't have, instead of the limits of an earlier connection.
+* v5 client frees the inflight window when a PUBREC or PUBCOMP reports an error.
 ### Security
 
 
