@@ -1,5 +1,5 @@
 use super::framed::Network;
-use super::mqttbytes::v5::*;
+use super::mqttbytes::{v5::*, QoS};
 use super::{Incoming, MqttOptions, MqttState, Outgoing, Request, StateError, Transport};
 use crate::eventloop::socket_connect;
 use crate::framed::AsyncReadWrite;
@@ -123,24 +123,23 @@ impl EventLoop {
     pub fn clean(&mut self) {
         self.network = None;
         self.keepalive_timeout = None;
-        self.pending.extend(self.state.clean());
+
+        // unacked requests are older than the pending ones, which weren't sent on this connection
+        let mut pending = VecDeque::from(self.state.clean());
+        pending.append(&mut self.pending);
+        self.pending = pending;
 
         // drain requests from channel which weren't yet received
-        let mut requests_in_channel: Vec<_> = self.requests_rx.drain().collect();
-
-        requests_in_channel.retain(|request| {
-            match request {
-                Request::PubAck(_) => false, // Wait for publish retransmission, else the broker could be confused by an unexpected ack
-                _ => true,
-            }
-        });
-
-        self.pending.extend(requests_in_channel);
+        self.pending.extend(self.requests_rx.drain());
+        // Wait for publish retransmission, else the broker could be confused by an unexpected ack
+        self.pending
+            .retain(|request| !matches!(request, Request::PubAck(_)));
     }
 
     /// Yields Next notification or outgoing request and periodically pings
     /// the broker. Continuing to poll will reconnect to the broker if there is
-    /// a disconnection.
+    /// a disconnection. An error about a publish that must not be sent, e.g. because it is too large
+    /// for the broker, doesn't close the connection. The publish is dropped.
     /// **NOTE** Don't block this while iterating
     pub async fn poll(&mut self) -> Result<Event, ConnectionError> {
         if self.network.is_none() {
@@ -164,7 +163,7 @@ impl EventLoop {
         }
 
         match self.select().await {
-            Ok(v) => Ok(v),
+            Ok(result) => result,
             Err(e) => {
                 // MQTT requires that packets pending acknowledgement should be republished on session resume.
                 // Move pending messages from state to eventloop.
@@ -174,17 +173,25 @@ impl EventLoop {
         }
     }
 
-    /// Select on network and requests and generate keepalive pings when necessary
-    async fn select(&mut self) -> Result<Event, ConnectionError> {
+    /// Select on network and requests and generate keepalive pings when necessary. The inner error
+    /// is about a request that must not be sent, which doesn't affect the connection.
+    async fn select(&mut self) -> Result<Result<Event, ConnectionError>, ConnectionError> {
         let network = self.network.as_mut().unwrap();
         // let await_acks = self.state.await_acks;
 
-        let inflight_full = self.state.inflight >= self.state.max_outgoing_inflight;
-        let collision = self.state.collision.is_some();
+        let window_open = self.state.inflight() < self.state.max_outgoing_inflight;
+        // QoS 1, 2 publishes from the previous connection wait for the window like new requests.
+        // Other packets, like PUBREL or SUBSCRIBE, don't need it.
+        let can_send = self.state.has_free_pkid()
+            && match self.pending.front() {
+                Some(Request::Publish(publish)) if publish.qos != QoS::AtMostOnce => window_open,
+                Some(_) => true,
+                None => window_open,
+            };
 
         // Read buffered events from previous polls before calling a new poll
         if let Some(event) = self.state.events.pop_front() {
-            return Ok(event);
+            return Ok(Ok(event));
         }
 
         // this loop is necessary since self.incoming.pop_front() might return None. In that case,
@@ -193,51 +200,34 @@ impl EventLoop {
             // Handles pending and new requests.
             // If available, prioritises pending requests from previous session.
             // Else, pulls next request from user requests channel.
-            // If conditions in the below branch are for flow control.
-            // The branch is disabled if there's no pending messages and new user requests
-            // cannot be serviced due flow control.
-            // We read next user user request only when inflight messages are < configured inflight
-            // and there are no collisions while handling previous outgoing requests.
             //
-            // Flow control is based on ack count. If inflight packet count in the buffer is
-            // less than max_inflight setting, next outgoing request will progress. For this
-            // to work correctly, broker should ack in sequence (a lot of brokers won't)
-            //
-            // E.g If max inflight = 5, user requests will be blocked when inflight queue
-            // looks like this                 -> [1, 2, 3, 4, 5].
-            // If broker acking 2 instead of 1 -> [1, x, 3, 4, 5].
-            // This pulls next user request. But because max packet id = max_inflight, next
-            // user request's packet id will roll to 1. This replaces existing packet id 1.
-            // Resulting in a collision
-            //
-            // Eventloop can stop receiving outgoing user requests when previous outgoing
-            // request collided. I.e collision state. Collision state will be cleared only
-            // when correct ack is received
-            // Full inflight queue will look like -> [1a, 2, 3, 4, 5].
-            // If 3 is acked instead of 1 first   -> [1a, 2, x, 4, 5].
-            // After collision with pkid 1        -> [1b ,2, x, 4, 5].
-            // 1a is saved to state and event loop is set to collision mode stopping new
-            // outgoing requests (along with 1b).
+            // The branch is disabled while the next request has to wait for the broker's window. The
+            // window counts publishes until their last ack. Packet ids don't depend on it, so the
+            // broker can ack in any order.
             o = Self::next_request(
                 &mut self.pending,
                 &self.requests_rx,
                 self.options.pending_throttle
-            ), if !self.pending.is_empty() || (!inflight_full && !collision) => match o {
-                Ok(request) => {
-                    if let Some(outgoing) = self.state.handle_outgoing_packet(request)? {
-                        network.write(outgoing).await?;
-                    }
-                    network.flush().await?;
-                    Ok(self.state.events.pop_front().unwrap())
+            ), if can_send => {
+                o?;
+                // Finish the write of a cancelled `poll` first. After that, `write` doesn't wait, so
+                // the request can't get lost between leaving `pending` and being written
+                network.flush().await?;
+                let request = self.pending.pop_front().unwrap();
+                match self.state.handle_outgoing_packet(request) {
+                    Ok(Some(outgoing)) => network.write(outgoing).await?,
+                    Ok(None) => {}
+                    Err(e) => return Ok(Err(e.into())),
                 }
-                Err(_) => Err(ConnectionError::RequestsDone),
+                network.flush().await?;
+                Ok(Ok(self.state.events.pop_front().unwrap()))
             },
             // Pull a bunch of packets from network, reply in bunch and yield the first item
             o = network.readb(&mut self.state) => {
                 o?;
                 // flush all the acks and return first incoming packet
                 network.flush().await?;
-                Ok(self.state.events.pop_front().unwrap())
+                Ok(Ok(self.state.events.pop_front().unwrap()))
             },
             // We generate pings irrespective of network activity. This keeps the ping logic
             // simple. We can change this behavior in future if necessary (to prevent extra pings)
@@ -249,27 +239,24 @@ impl EventLoop {
                     network.write(outgoing).await?;
                 }
                 network.flush().await?;
-                Ok(self.state.events.pop_front().unwrap())
+                Ok(Ok(self.state.events.pop_front().unwrap()))
             }
         }
     }
 
+    /// Waits until the next request is at the front of `pending`
     async fn next_request(
         pending: &mut VecDeque<Request>,
         rx: &Receiver<Request>,
         pending_throttle: Duration,
-    ) -> Result<Request, ConnectionError> {
-        if !pending.is_empty() {
-            time::sleep(pending_throttle).await;
-            // We must call .next() AFTER sleep() otherwise .next() would
-            // advance the iterator but the future might be canceled before return
-            Ok(pending.pop_front().unwrap())
+    ) -> Result<(), ConnectionError> {
+        if pending.is_empty() {
+            let request = rx.recv_async().await;
+            pending.push_back(request.map_err(|_| ConnectionError::RequestsDone)?);
         } else {
-            match rx.recv_async().await {
-                Ok(r) => Ok(r),
-                Err(_) => Err(ConnectionError::RequestsDone),
-            }
+            time::sleep(pending_throttle).await;
         }
+        Ok(())
     }
 }
 
@@ -431,5 +418,205 @@ async fn mqtt_connect(
         }
         Incoming::ConnAck(connack) => Err(ConnectionError::ConnectionRefused(connack.code)),
         packet => Err(ConnectionError::NotConnAck(Box::new(packet))),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use bytes::BytesMut;
+    use tokio::net::TcpListener;
+
+    fn publish(i: u8) -> Request {
+        publish_with(QoS::AtLeastOnce, vec![i])
+    }
+
+    fn publish_with(qos: QoS, payload: Vec<u8>) -> Request {
+        Request::Publish(Publish::new("hello/world", qos, payload, None))
+    }
+
+    #[test]
+    fn clean_keeps_the_send_order() {
+        let mut eventloop = EventLoop::new(MqttOptions::new("test", "127.0.0.1", 1883), 10);
+        // Two unacked publishes, with packet ids 65535 and 1, and one that wasn't sent yet
+        eventloop.state.last_pkid = u16::MAX - 1;
+        eventloop.state.handle_outgoing_packet(publish(0)).unwrap();
+        eventloop.state.handle_outgoing_packet(publish(1)).unwrap();
+        eventloop.pending.push_back(publish(2));
+        // An ack of a received publish doesn't belong to the next connection
+        eventloop
+            .pending
+            .push_back(Request::PubAck(PubAck::new(1, None)));
+
+        eventloop.clean();
+
+        let payloads: Vec<u8> = eventloop
+            .pending
+            .iter()
+            .map(|request| match request {
+                Request::Publish(publish) => publish.payload[0],
+                request => panic!("Unexpected request: {request:?}"),
+            })
+            .collect();
+        assert_eq!(payloads, [0, 1, 2]);
+    }
+
+    /// Starts a client with queued requests. Returns the listener of its broker and its errors.
+    async fn start_client(requests: Vec<Request>) -> (TcpListener, Receiver<ConnectionError>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut options = MqttOptions::new("test", "127.0.0.1", port);
+        options.set_clean_start(false);
+        let mut eventloop = EventLoop::new(options, requests.len());
+        for request in requests {
+            eventloop.requests_tx.try_send(request).unwrap();
+        }
+
+        let (errors_tx, errors) = bounded(10);
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = eventloop.poll().await {
+                    let _ = errors_tx.try_send(e);
+                }
+            }
+        });
+        (listener, errors)
+    }
+
+    /// Accepts the client's next connection, with a Maximum Packet Size of 100.
+    async fn accept(listener: &TcpListener, session_present: bool, receive_max: u8) -> Network {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut network = Network::new(stream, None);
+        assert!(matches!(network.read().await, Ok(Packet::Connect(..))));
+
+        let mut connack = BytesMut::from(&[0x20, 11, session_present as u8, 0, 8][..]);
+        connack.extend_from_slice(&[0x21, 0, receive_max]);
+        connack.extend_from_slice(&[0x27, 0, 0, 0, 100]);
+        let connack = Packet::read(&mut connack, None).unwrap();
+        network.write(connack).await.unwrap();
+        network.flush().await.unwrap();
+        network
+    }
+
+    /// Returns the next publish, which must have the given payload.
+    async fn expect_publish(network: &mut Network, payload: u8) -> Publish {
+        let packet = time::timeout(Duration::from_secs(5), network.read())
+            .await
+            .expect("client stopped publishing");
+        match packet.unwrap() {
+            Packet::Publish(publish) => {
+                assert_eq!(publish.payload[0], payload);
+                publish
+            }
+            packet => panic!("Expected a publish, got {packet:?}"),
+        }
+    }
+
+    async fn send(network: &mut Network, packet: Packet) {
+        network.write(packet).await.unwrap();
+        network.flush().await.unwrap();
+    }
+
+    async fn ack(network: &mut Network, publish: Publish) {
+        send(network, Packet::PubAck(PubAck::new(publish.pkid, None))).await;
+    }
+
+    #[tokio::test]
+    async fn publishes_are_not_lost_when_poll_is_cancelled() {
+        let mut eventloop = EventLoop::new(MqttOptions::new("test", "127.0.0.1", 1883), 10);
+        for i in 0..3 {
+            let payload = vec![i; 10_000];
+            eventloop
+                .pending
+                .push_back(publish_with(QoS::AtLeastOnce, payload));
+        }
+        // The broker doesn't read yet, so the writes have to wait
+        let (client, broker) = tokio::io::duplex(1000);
+        eventloop.network = Some(Network::new(client, None));
+        eventloop.keepalive_timeout = Some(Box::pin(time::sleep(Duration::from_secs(60))));
+        for _ in 0..10 {
+            let _ = time::timeout(Duration::from_millis(1), eventloop.poll()).await;
+        }
+
+        tokio::spawn(async move { while eventloop.poll().await.is_ok() {} });
+        let mut network = Network::new(broker, None);
+        for i in 0..3 {
+            expect_publish(&mut network, i).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_that_is_too_large_does_not_block_the_others() {
+        let large = publish_with(QoS::AtLeastOnce, vec![0; 100]);
+        let (listener, errors) = start_client(vec![large, publish(1)]).await;
+
+        let mut network = accept(&listener, false, 2).await;
+        expect_publish(&mut network, 1).await;
+        assert!(matches!(
+            errors.try_recv(),
+            Ok(ConnectionError::MqttState(
+                StateError::OutgoingPacketTooLarge { .. }
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn qos2_flows_continue_when_the_session_resumes() {
+        let requests = (0..3).map(|i| publish_with(QoS::ExactlyOnce, vec![i]));
+        let (listener, _) = start_client(requests.collect()).await;
+
+        let mut network = accept(&listener, false, 3).await;
+        let mut pkids = vec![];
+        for i in 0..3 {
+            pkids.push(expect_publish(&mut network, i).await.pkid);
+        }
+        for pkid in &pkids[..2] {
+            send(&mut network, Packet::PubRec(PubRec::new(*pkid, None))).await;
+            assert!(matches!(network.read().await, Ok(Packet::PubRel(p)) if p.pkid == *pkid));
+        }
+        drop(network);
+
+        // The window is smaller now, but releases don't wait for it
+        let mut network = accept(&listener, true, 1).await;
+        for pkid in &pkids[..2] {
+            assert!(matches!(network.read().await, Ok(Packet::PubRel(p)) if p.pkid == *pkid));
+        }
+        for pkid in &pkids[..2] {
+            send(&mut network, Packet::PubComp(PubComp::new(*pkid, None))).await;
+        }
+        assert_eq!(expect_publish(&mut network, 2).await.pkid, pkids[2]);
+    }
+
+    #[tokio::test]
+    async fn window_and_order_hold_across_a_reconnect() {
+        let filter = Filter::new("hello/world", QoS::AtLeastOnce);
+        let subscribe = Request::Subscribe(Subscribe::new(filter, None));
+        let requests = (0..6).map(publish).chain([subscribe]);
+        let (listener, _) = start_client(requests.collect()).await;
+
+        // An ack makes room for the next publish, even while an older one is unacked
+        let mut network = accept(&listener, false, 2).await;
+        expect_publish(&mut network, 0).await;
+        let acked = expect_publish(&mut network, 1).await;
+        ack(&mut network, acked).await;
+        expect_publish(&mut network, 2).await;
+        drop(network);
+
+        // When the session resumes, unacked publishes come first and all of them wait for the window
+        let mut network = accept(&listener, true, 2).await;
+        let mut unacked = expect_publish(&mut network, 0).await;
+        assert!(unacked.dup);
+        for (i, is_resent) in [(2, true), (3, false), (4, false), (5, false)] {
+            let next = expect_publish(&mut network, i).await;
+            assert_eq!(next.dup, is_resent);
+            if i < 5 {
+                let packet = time::timeout(Duration::from_millis(100), network.read()).await;
+                assert!(packet.is_err(), "Expected no packet, got {packet:?}");
+                ack(&mut network, unacked).await;
+            }
+            unacked = next;
+        }
+        // The window is still full, but only publishes wait for it
+        assert!(matches!(network.read().await, Ok(Packet::Subscribe(_))));
     }
 }

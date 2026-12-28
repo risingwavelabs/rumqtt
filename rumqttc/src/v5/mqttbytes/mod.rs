@@ -170,6 +170,8 @@ pub enum Error {
     PayloadNotUtf8(#[from] Utf8Error),
     #[error("Topic not utf-8")]
     TopicNotUtf8,
+    #[error("Topic name is empty, longer than 65535 bytes, or contains a null character or a wildcard")]
+    InvalidTopic,
     #[error("Promised boundary crossed, contains {0} bytes")]
     BoundaryCrossed(usize),
     #[error("Packet is malformed")]
